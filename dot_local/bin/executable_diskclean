@@ -1,0 +1,552 @@
+#!/usr/bin/env bash
+# diskclean — find what eats disk space and propose cleanups.
+#
+# Scanning is read-only. Nothing is deleted until you pick items AND type 'yes'
+# after seeing the exact commands.
+#
+# Usage:
+#   diskclean                 scan, show the report, then ask what to clean
+#   diskclean --report        scan and show the report only (never prompts)
+#   diskclean show            show the last report again (no rescan)
+#   diskclean details N       list what item N would remove (paths, sizes)
+#   diskclean run 1,3,7-10    run items from the last report (asks 'yes' first)
+#                             also accepts 'safe' = every safe item
+# Options for scanning:
+#   --idle N                  projects/worktrees idle N days count as stale (default 30)
+#   --roots "DIR DIR"         where to look for project build artifacts (default: $HOME)
+#
+# Reports and path lists are kept in ~/.local/state/diskclean/.
+
+set -uo pipefail
+
+IDLE_DAYS=30
+REPORT_ONLY=0
+ROOTS="${DISKCLEAN_ROOTS:-$HOME}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/diskclean"
+PLAN=$STATE_DIR/plan
+MIN_BYTES=$((100 * 1024 * 1024)) # hide items under 100 MiB
+SEP=$'\x1f'
+MODE=scan ARG=""
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --report|-r) REPORT_ONLY=1 ;;
+    --idle) IDLE_DAYS="$2"; shift ;;
+    --roots) ROOTS="$2"; shift ;;
+    -h|--help|help) usage; exit 0 ;;
+    show|list) MODE=show ;;
+    details|detail|d) MODE=details; ARG="${2:-}"; shift ;;
+    run) MODE=run; shift; ARG="$*"; break ;;
+    rm-list|trash-list|rm-worktrees) MODE="$1"; ARG="${2:-}"; shift ;;
+    *) echo "unknown argument: $1 (see diskclean --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+mkdir -p "$STATE_DIR"
+NOW=$(date +%s)
+IDLE_SECS=$((IDLE_DAYS * 86400))
+
+if [[ -t 1 ]]; then
+  B=$'\e[1m' D=$'\e[2m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'
+else
+  B= D= R= G= Y= C= N=
+fi
+
+have() { command -v "$1" >/dev/null 2>&1; }
+STEP=0 STEPS=6
+status() { # one self-overwriting line, never wraps
+  [[ -t 2 ]] || return 0
+  local cols msg; cols=$(tput cols 2>/dev/null || echo 80)
+  msg="[$STEP/$STEPS] $*"
+  printf '\r\e[K%s%s%s' "$D" "${msg:0:$((cols - 1))}" "$N" >&2
+}
+step() { STEP=$((STEP + 1)); status "$@"; }
+pretty() { local s=${1//$HOME/\~}; printf '%s' "$s"; } # display paths with ~
+human() { numfmt --to=iec --suffix=B --format='%.1f' "${1:-0}" 2>/dev/null || echo "${1}B"; }
+dirsize() { # bytes used by the given paths (missing paths ignored)
+  local p existing=()
+  for p in "$@"; do [[ -e "$p" ]] && existing+=("$p"); done
+  ((${#existing[@]})) || { echo 0; return; }
+  du -scb "${existing[@]}" 2>/dev/null | tail -1 | cut -f1
+}
+q() { printf '%q' "$1"; }
+
+# ---------------------------------------------------------------- item registry
+# risk: safe    = cache/regenerable, no data loss
+#       review  = regenerable but costs time/bandwidth, or you should glance at the list
+#       caution = may contain data you care about; read the details first
+#       info    = report only, no action offered (manual decision)
+ITEM_CAT=() ITEM_DESC=() ITEM_SIZE=() ITEM_RISK=() ITEM_CMD=() ITEM_NOTE=() ITEM_SUDO=() ITEM_LIST=()
+
+add() { # add CATEGORY SIZE RISK DESC CMD [NOTE] [SUDO] [LISTFILE]
+  local size=${2:-0}
+  ((size >= MIN_BYTES)) || return 0
+  ITEM_CAT+=("$1") ITEM_SIZE+=("$size") ITEM_RISK+=("$3") ITEM_DESC+=("$4")
+  ITEM_CMD+=("$5") ITEM_NOTE+=("${6:-}") ITEM_SUDO+=("${7:-0}") ITEM_LIST+=("${8:-}")
+}
+
+add_dir() { # add_dir CATEGORY RISK DESC PATH [NOTE] — delete the directory's contents
+  local size; size=$(dirsize "$4")
+  add "$1" "$size" "$2" "$3" "rm -rf -- $(q "$4")" "${5:-}"
+}
+
+# ---------------------------------------------------------------- scanners
+scan_docker() {
+  have docker || return 0
+  step "Docker…"
+  docker info >/dev/null 2>&1 || return 0
+  local type total active size reclaim bytes
+  while IFS=$'\t' read -r type reclaim; do
+    bytes=$(numfmt --from=iec "$(sed -E 's/ .*//; s/B$//' <<<"$reclaim")" 2>/dev/null || echo 0)
+    case "$type" in
+      "Build Cache") add Docker "$bytes" safe "Docker build cache (all unused layers)" "docker builder prune -af" ;;
+      Images) add Docker "$bytes" review "Docker images not used by any container" "docker image prune -af" \
+        "Re-pulled/rebuilt on next use. 'docker images' to inspect." ;;
+      Containers) add Docker "$bytes" review "Stopped Docker containers" "docker container prune -f" \
+        "'docker ps -a --filter status=exited' to inspect." ;;
+      "Local Volumes") add Docker "$bytes" caution "Docker volumes not attached to any container" "docker volume prune -af" \
+        "Volumes may hold databases (postgres, redis…). 'docker volume ls -f dangling=true' first." ;;
+    esac
+  done < <(docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null)
+}
+
+scan_packages() {
+  step "package caches…"
+  # pacman: keep the 2 latest versions of installed pkgs, drop all of uninstalled ones
+  if have paccache; then
+    local bytes
+    bytes=$( { paccache -dk2 -v 2>/dev/null; paccache -duk0 -v 2>/dev/null; } \
+      | grep -E '^/' | xargs -r du -cb 2>/dev/null | tail -1 | cut -f1)
+    add "System pkgs" "${bytes:-0}" safe "pacman cache: old package versions (keeps 2 latest)" \
+      "sudo paccache -rk2 && sudo paccache -ruk0" "" 1
+  elif [[ -d /var/cache/pacman/pkg ]]; then
+    add "System pkgs" "$(dirsize /var/cache/pacman/pkg)" review \
+      "pacman package cache (size = whole cache; -Sc drops packages no longer installed)" \
+      "sudo pacman -Sc --noconfirm" "Install pacman-contrib for finer cleanup (keep 2 latest versions)." 1
+  fi
+  if have pacman; then
+    local orphans; orphans=$(pacman -Qdtq 2>/dev/null)
+    if [[ -n "$orphans" ]]; then
+      local bytes n
+      n=$(wc -l <<<"$orphans")
+      bytes=$(LC_ALL=C pacman -Qi $orphans 2>/dev/null | awk -F': ' '/^Installed Size/{
+        split($2,a," "); m=1; if(a[2]=="KiB")m=1024; if(a[2]=="MiB")m=1048576; if(a[2]=="GiB")m=1073741824; s+=a[1]*m}
+        END{printf "%d", s}')
+      echo "$orphans" >"$STATE_DIR/orphan-packages.txt"
+      add "System pkgs" "$bytes" review "$n orphan packages (installed as deps, nothing needs them)" \
+        "sudo pacman -Rns \$(cat $(q "$STATE_DIR/orphan-packages.txt"))" \
+        "" 1 "$STATE_DIR/orphan-packages.txt"
+    fi
+  fi
+  [[ -d $HOME/.cache/yay ]] && add_dir "System pkgs" safe "yay AUR build cache" "$HOME/.cache/yay"
+  if [[ -d /var/log/journal ]]; then
+    local j; j=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -1)
+    j=$(numfmt --from=iec "${j:-0}" 2>/dev/null || echo 0)
+    add "System pkgs" "$((j > 300 * 1048576 ? j - 300 * 1048576 : 0))" safe \
+      "systemd journal ($(human "$j"); shrink to 300M)" "sudo journalctl --vacuum-size=300M" "" 1
+  fi
+
+  status "dev tool caches…"
+  have npm && add Dev "$(dirsize "$HOME/.npm/_cacache")" safe "npm download cache" "npm cache clean --force"
+
+  if have pnpm; then
+    local store; store=$(pnpm store path 2>/dev/null)
+    [[ -n "$store" ]] && add Dev "$(dirsize "$store")" safe \
+      "pnpm store (prune removes packages no project references; size shown is the whole store)" "pnpm store prune"
+  fi
+  [[ -d $HOME/.cache/pnpm ]] && add_dir Dev safe "pnpm metadata cache" "$HOME/.cache/pnpm"
+  [[ -d $HOME/.yarn/berry/cache ]] && add_dir Dev safe "yarn berry global cache" "$HOME/.yarn/berry/cache"
+  [[ -d $HOME/.cache/yarn ]] && add_dir Dev safe "yarn v1 cache" "$HOME/.cache/yarn"
+  [[ -d $HOME/.cache/node-gyp ]] && add_dir Dev safe "node-gyp headers cache" "$HOME/.cache/node-gyp"
+  have uv && add Dev "$(dirsize "$(uv cache dir 2>/dev/null)")" safe "uv cache" "uv cache clean"
+  [[ -d $HOME/.cache/pip ]] && add_dir Dev safe "pip cache" "$HOME/.cache/pip"
+  if have go; then
+    add Dev "$(dirsize "$(go env GOCACHE)")" safe "Go build cache" "go clean -cache"
+    add Dev "$(dirsize "$(go env GOMODCACHE)")" review "Go module cache (re-downloaded on build)" "go clean -modcache"
+  fi
+  [[ -d $HOME/.cargo/registry ]] && add Dev "$(dirsize "$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src")" safe \
+    "Cargo registry downloads (index kept)" "rm -rf -- $(q "$HOME/.cargo/registry/cache") $(q "$HOME/.cargo/registry/src")"
+  [[ -d $HOME/.gradle/daemon ]] && add_dir Dev safe "Gradle daemon logs" "$HOME/.gradle/daemon" \
+    "Stop daemons first if a build is running: gradle --stop"
+  [[ -d $HOME/.gradle/caches ]] && add_dir Dev review "Gradle dependency/build caches" "$HOME/.gradle/caches" \
+    "Next Gradle/Android build re-downloads everything."
+  [[ -d $HOME/.cache/ms-playwright ]] && add_dir Dev review "Playwright browsers" "$HOME/.cache/ms-playwright" \
+    "Reinstall with 'npx playwright install' when needed."
+  [[ -d $HOME/.cache/huggingface ]] && add_dir Dev review "Hugging Face model/dataset cache" "$HOME/.cache/huggingface" \
+    "Models are re-downloaded on next use (can be several GB)."
+  have mise && add Dev "$(mise prune --dry-run 2>&1 | grep -oE '/[^ ]+' | xargs -r du -cb 2>/dev/null | tail -1 | cut -f1)" \
+    safe "mise: tool versions no config uses anymore" "mise prune -y"
+  if [[ -d $HOME/.pm2/logs ]]; then
+    add Dev "$(dirsize "$HOME/.pm2/logs")" safe "pm2 process logs" \
+      "find $(q "$HOME/.pm2/logs") -type f -name '*.log' -exec truncate -s0 {} + ; find $(q "$HOME/.pm2/logs") -type f -name '*__*.log' -delete" \
+      "Truncates logs in place (safe while pm2 runs). Consider: pm2 install pm2-logrotate"
+  fi
+}
+
+scan_apps() {
+  step "application caches…"
+  local d
+  for d in spotify JetBrains BraveSoftware zen mozilla Google chromium google-chrome \
+           codex-update-manager codex-runtimes thumbnails fontconfig mesa_shader_cache \
+           nvidia electron typescript Cypress; do
+    [[ -d $HOME/.cache/$d ]] && add_dir "App caches" safe "~/.cache/$d" "$HOME/.cache/$d" \
+      "Close the app first; it rebuilds its cache."
+  done
+  [[ -d $HOME/.cache/dots-hyprland ]] && add_dir "App caches" review "dots-hyprland installer clone" \
+    "$HOME/.cache/dots-hyprland" "Re-cloned by the dots-hyprland installer/updater."
+  for d in Cache CachedData CachedExtensionVSIXs "Code Cache" GPUCache logs; do
+    [[ -d $HOME/.config/Cursor/$d ]] && add_dir "App caches" safe "Cursor $d" "$HOME/.config/Cursor/$d" \
+      "Quit Cursor first."
+  done
+  for d in discord Signal Slack Claude obsidian; do
+    local c
+    for c in Cache "Code Cache" GPUCache; do
+      [[ -d $HOME/.config/$d/$c ]] && add_dir "App caches" safe "$d $c" "$HOME/.config/$d/$c" "Quit $d first."
+    done
+  done
+  local bak=$HOME/.config/Cursor/User/globalStorage/state.vscdb.backup
+  [[ -f $bak ]] && add "App caches" "$(dirsize "$bak")" review \
+    "Cursor old state DB backup ($(date -r "$bak" +%F))" "rm -f -- $(q "$bak")" \
+    "Stale copy of Cursor's state; the live state.vscdb is untouched."
+  local trash=$HOME/.local/share/Trash
+  [[ -d $trash ]] && add Trash "$(dirsize "$trash")" safe "Trash bin" \
+    "rm -rf -- $(q "$trash/files") $(q "$trash/info") $(q "$trash/expunged")"
+}
+
+project_age() { # seconds since last activity in a project dir
+  local dir=$1 t
+  t=$(git -C "$dir" log -1 --format=%ct 2>/dev/null)
+  if [[ -z "$t" ]]; then t=$(stat -c %Y "$dir" 2>/dev/null || echo "$NOW"); else
+    local m; m=$(stat -c %Y "$dir" 2>/dev/null || echo 0); ((m > t)) && t=$m
+  fi
+  echo $((NOW - t))
+}
+
+scan_artifacts() {
+  step "project build folders (idle > ${IDLE_DAYS}d)…"
+  local found=0
+  local kinds=(node_modules target .venv venv .next .turbo .gradle __pycache__ .pytest_cache .mypy_cache)
+  local -A list_file bytes count
+  local k; for k in "${kinds[@]}"; do list_file[$k]="$STATE_DIR/artifacts-$k.txt"; : >"${list_file[$k]}"; bytes[$k]=0; count[$k]=0; done
+
+  local findexpr=() first=1
+  for k in "${kinds[@]}"; do ((first)) || findexpr+=(-o); findexpr+=(-name "$k"); first=0; done
+
+  local root path parent name ok age size
+  for root in $ROOTS; do
+    [[ -d $root ]] || continue
+    while IFS= read -r -d '' path; do
+      parent=${path%/*}; name=${path##*/}
+      ok=0
+      case "$name" in
+        node_modules) [[ -f $parent/package.json ]] && ok=1 ;;
+        target) [[ -f $parent/Cargo.toml || -f $parent/pom.xml || -f $parent/build.sbt ]] && ok=1 ;;
+        .venv|venv) [[ -f $path/pyvenv.cfg ]] && ok=1 ;;
+        .next|.turbo) [[ -f $parent/package.json ]] && ok=1 ;;
+        .gradle) [[ -f $parent/settings.gradle || -f $parent/settings.gradle.kts || -f $parent/build.gradle || -f $parent/build.gradle.kts ]] && ok=1 ;;
+        __pycache__|.pytest_cache|.mypy_cache) ok=1 ;;
+      esac
+      ((ok)) || continue
+      age=$(project_age "$parent")
+      ((age >= IDLE_SECS)) || continue
+      size=$(du -sb "$path" 2>/dev/null | cut -f1)
+      printf '%s\t%s\t%sd idle\n' "$(human "$size")" "$path" "$((age / 86400))" >>"${list_file[$name]}"
+      bytes[$name]=$((bytes[$name] + size)); count[$name]=$((count[$name] + 1))
+      found=$((found + 1))
+      ((found % 10 == 0)) && status "project build folders (idle > ${IDLE_DAYS}d)… $found found"
+    done < <(find "$root" -xdev \( -path "$root/.*" -o -path "$HOME/.local" -o -path "$HOME/.cache" -o -path "$HOME/.config" \) -prune \
+              -o -type d \( "${findexpr[@]}" \) -print0 -prune 2>/dev/null)
+  done
+
+  for k in "${kinds[@]}"; do
+    ((count[$k])) || continue
+    sort -rh -o "${list_file[$k]}" "${list_file[$k]}"
+    local risk=safe note="Rebuilt/reinstalled when you return to the project."
+    [[ $k == .venv || $k == venv ]] && risk=review
+    add "Projects" "${bytes[$k]}" "$risk" "$k: ${count[$k]} dirs in projects idle > ${IDLE_DAYS}d" \
+      "diskclean rm-list $(q "${list_file[$k]}")" "$note" 0 "${list_file[$k]}"
+  done
+}
+
+scan_worktrees() {
+  local wtroot=$HOME/worktrees
+  [[ -d $wtroot ]] || return 0
+  step "git worktrees…"
+  local list=$STATE_DIR/stale-worktrees.txt dirty=$STATE_DIR/dirty-worktrees.txt
+  : >"$list"; : >"$dirty"
+  local wt age size total=0 n=0 dtotal=0 dn=0
+  for wt in "$wtroot"/*/; do
+    wt=${wt%/}
+    git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue
+    age=$(project_age "$wt")
+    ((age >= IDLE_SECS)) || continue
+    size=$(du -sb "$wt" 2>/dev/null | cut -f1)
+    local br; br=$(git -C "$wt" branch --show-current 2>/dev/null)
+    if [[ -z $(git -C "$wt" status --porcelain 2>/dev/null) ]]; then
+      local unpushed=""
+      git -C "$wt" rev-parse '@{u}' >/dev/null 2>&1 && \
+        [[ $(git -C "$wt" rev-list --count '@{u}..HEAD' 2>/dev/null) != 0 ]] && unpushed=" UNPUSHED"
+      printf '%s\t%s\t%sd idle\tbranch=%s%s\n' "$(human "$size")" "$wt" "$((age / 86400))" "${br:-detached}" "$unpushed" >>"$list"
+      total=$((total + size)); n=$((n + 1))
+    else
+      printf '%s\t%s\t%sd idle\tbranch=%s\n' "$(human "$size")" "$wt" "$((age / 86400))" "${br:-detached}" >>"$dirty"
+      dtotal=$((dtotal + size)); dn=$((dn + 1))
+    fi
+  done
+  sort -rh -o "$list" "$list"; sort -rh -o "$dirty" "$dirty"
+  # git worktree remove refuses dirty trees; the branch itself is kept, so commits are not lost.
+  ((n)) && add Worktrees "$total" review "$n clean git worktrees in ~/worktrees idle > ${IDLE_DAYS}d" \
+    "diskclean rm-worktrees $(q "$list")" \
+    "Branches are kept (only the checkout is removed); dirty trees are refused." 0 "$list"
+  ((dn)) && add Worktrees "$dtotal" info "$dn worktrees idle > ${IDLE_DAYS}d WITH uncommitted changes" "" \
+    "Not touched automatically. Paths: $(pretty "$dirty")"
+}
+
+scan_review_only() {
+  step "personal folders and large files…"
+  local dl=$HOME/Downloads
+  if [[ -d $dl ]]; then
+    local list=$STATE_DIR/old-downloads.txt
+    find "$dl" -mindepth 1 -maxdepth 1 -mtime +90 -print0 2>/dev/null | du -sb --files0-from=- 2>/dev/null \
+      | sort -rn | awk -F'\t' '{cmd="numfmt --to=iec "$1; cmd|getline h; close(cmd); print h"\t"$2}' >"$list"
+    local b; b=$(awk -F'\t' '{print $1}' "$list" | numfmt --from=iec 2>/dev/null | paste -sd+ | bc 2>/dev/null)
+    add Personal "${b:-0}" caution "$(wc -l <"$list") items in ~/Downloads older than 90 days" \
+      "diskclean trash-list $(q "$list")" \
+      "Moved to Trash, not deleted. Delete lines from the list to keep files." 0 "$list"
+  fi
+  [[ -d $HOME/.android/avd ]] && add Personal "$(dirsize "$HOME/.android/avd")" info "Android emulator images (~/.android/avd)" "" \
+    "Delete unused AVDs from Android Studio's Device Manager."
+  [[ -d $HOME/Android/Sdk ]] && add Personal "$(dirsize "$HOME/Android/Sdk")" info "Android SDK (~/Android/Sdk)" "" \
+    "Remove old platforms/system-images via Android Studio SDK Manager."
+  [[ -d $HOME/.local/share/Steam ]] && add Personal "$(dirsize "$HOME/.local/share/Steam")" info "Steam library" "" \
+    "Uninstall games from Steam."
+  local cdb=$HOME/.config/Cursor/User/globalStorage/state.vscdb
+  [[ -f $cdb ]] && add Personal "$(dirsize "$cdb")" info "Cursor state DB (chat history, settings)" "" \
+    "Holds your Cursor chats; not touched. Old chats can be deleted inside Cursor."
+
+  status "large files (>1G)…"
+  local big=$STATE_DIR/large-files.txt
+  find "$HOME" -xdev \( -path "$HOME/.cache" -o -path "$HOME/.local/share/Steam" -o -path "$HOME/.docker" -o -name node_modules -o -name .git \) -prune \
+    -o -type f -size +1G -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -40 \
+    | awk -F'\t' '{cmd="numfmt --to=iec "$1; cmd|getline h; close(cmd); print h"\t"$2}' >"$big"
+}
+
+# ---------------------------------------------------------------- plan file
+# One line per item, fields separated by \x1f:
+#   num risk size sudo category desc cmd note listfile
+# Actionable items are numbered by size; info items get num "-".
+save_plan() {
+  local i n=0 tmp=$PLAN.tmp
+  : >"$tmp"
+  printf '#scanned=%s idle=%s\n' "$NOW" "$IDLE_DAYS" >>"$tmp"
+  while read -r _ i; do
+    [[ ${ITEM_RISK[$i]} == info ]] && continue
+    n=$((n + 1))
+    printf '%s\n' "$n$SEP${ITEM_RISK[$i]}$SEP${ITEM_SIZE[$i]}$SEP${ITEM_SUDO[$i]}$SEP${ITEM_CAT[$i]}$SEP${ITEM_DESC[$i]}$SEP${ITEM_CMD[$i]}$SEP${ITEM_NOTE[$i]}$SEP${ITEM_LIST[$i]}" >>"$tmp"
+  done < <(for i in "${!ITEM_SIZE[@]}"; do echo "${ITEM_SIZE[$i]} $i"; done | sort -rn)
+  while read -r _ i; do
+    [[ ${ITEM_RISK[$i]} == info ]] || continue
+    printf '%s\n' "-${SEP}info$SEP${ITEM_SIZE[$i]}${SEP}0$SEP${ITEM_CAT[$i]}$SEP${ITEM_DESC[$i]}$SEP$SEP${ITEM_NOTE[$i]}$SEP${ITEM_LIST[$i]}" >>"$tmp"
+  done < <(for i in "${!ITEM_SIZE[@]}"; do echo "${ITEM_SIZE[$i]} $i"; done | sort -rn)
+  mv "$tmp" "$PLAN"
+}
+
+load_plan() {
+  [[ -s $PLAN ]] || { echo "No previous scan. Run 'diskclean' first." >&2; exit 1; }
+  P_NUM=() P_RISK=() P_SIZE=() P_SUDO=() P_CAT=() P_DESC=() P_CMD=() P_NOTE=() P_LIST=()
+  local line scanned
+  scanned=$(head -1 "$PLAN" | sed -E 's/.*scanned=([0-9]+).*/\1/')
+  PLAN_AGE=$(( ($(date +%s) - ${scanned:-0}) / 60 ))
+  while IFS= read -r line; do
+    [[ $line == \#* ]] && continue
+    IFS=$SEP read -r a b c d e f g h i <<<"$line"
+    P_NUM+=("$a") P_RISK+=("$b") P_SIZE+=("$c") P_SUDO+=("$d") P_CAT+=("$e")
+    P_DESC+=("$f") P_CMD+=("$g") P_NOTE+=("$h") P_LIST+=("$i")
+  done <"$PLAN"
+}
+
+risk_color() { case "$1" in safe) printf '%s' "$G" ;; review) printf '%s' "$Y" ;; caution) printf '%s' "$R" ;; *) printf '%s' "$D" ;; esac; }
+
+# ---------------------------------------------------------------- report
+print_item() { # index into P_*
+  local j=$1 tag=${P_RISK[$1]}
+  [[ ${P_SUDO[$j]} == 1 ]] && tag+=" (sudo)"
+  printf '\n %s%3s%s  %s%-9s%s %s%-15s%s %s\n' "$B" "${P_NUM[$j]}" "$N" "$B" "$(human "${P_SIZE[$j]}")" "$N" \
+    "$(risk_color "${P_RISK[$j]}")" "$tag" "$N" "${P_DESC[$j]}"
+  [[ -n ${P_NOTE[$j]} ]] && printf '      %s%s%s\n' "$D" "${P_NOTE[$j]}" "$N"
+  [[ -n ${P_LIST[$j]} ]] && printf '      %swhat it removes:  diskclean details %s%s\n' "$D" "${P_NUM[$j]}" "$N"
+  [[ -n ${P_CMD[$j]} ]] && printf '      %s$ %s%s\n' "$C" "$(pretty "${P_CMD[$j]}")" "$N"
+}
+
+print_report() {
+  load_plan
+  local fs j total=0 safe_total=0 cat_prev=""
+  fs=$(df -h --output=size,used,avail,pcent "$HOME" | tail -1)
+  printf '\n%sDisk%s  %s\n' "$B" "$N" "$(awk '{printf "size %s · used %s · free %s · %s full", $1,$2,$3,$4}' <<<"$fs")"
+  ((PLAN_AGE > 5)) && printf '%sReport from %d min ago — run diskclean to rescan.%s\n' "$Y" "$PLAN_AGE" "$N"
+
+  printf '\n%s━━ Can be cleaned ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$B" "$N"
+  for j in "${!P_NUM[@]}"; do
+    [[ ${P_RISK[$j]} == info ]] && continue
+    print_item "$j"
+    total=$((total + P_SIZE[j]))
+    [[ ${P_RISK[$j]} == safe ]] && safe_total=$((safe_total + P_SIZE[j]))
+  done
+
+  printf '\n\n%s━━ For you to decide (no command offered) ━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$B" "$N"
+  for j in "${!P_NUM[@]}"; do
+    [[ ${P_RISK[$j]} == info ]] || continue
+    printf '\n      %-9s %s\n' "$(human "${P_SIZE[$j]}")" "${P_DESC[$j]}"
+    [[ -n ${P_NOTE[$j]} ]] && printf '                %s%s%s\n' "$D" "${P_NOTE[$j]}" "$N"
+  done
+  if [[ -s $STATE_DIR/large-files.txt ]]; then
+    printf '\n      %sLargest files (>1G):%s\n' "$B" "$N"
+    head -8 "$STATE_DIR/large-files.txt" | while IFS=$'\t' read -r sz p; do
+      printf '      %-9s %s\n' "$sz" "$(pretty "$p")"
+    done
+  fi
+
+  printf '\n%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$B" "$N"
+  printf '%sReclaimable:%s %s, of which %s%s%s is safe cache.\n' "$B" "$N" "$(human $total)" "$G" "$(human $safe_total)" "$N"
+  printf '%ssafe%s regenerates by itself · %sreview%s regenerable but slow · %scaution%s may hold data\n' \
+    "$G" "$N" "$Y" "$N" "$R" "$N"
+}
+
+# ---------------------------------------------------------------- details
+show_details() {
+  load_plan
+  local j
+  for j in "${!P_NUM[@]}"; do
+    [[ ${P_NUM[$j]} == "$1" ]] || continue
+    print_item "$j"
+    if [[ -n ${P_LIST[$j]} && -s ${P_LIST[$j]} ]]; then
+      local n; n=$(wc -l <"${P_LIST[$j]}")
+      printf '\n      %s%d entries, largest first:%s\n\n' "$B" "$n" "$N"
+      head -40 "${P_LIST[$j]}" | while IFS=$'\t' read -r a b rest; do
+        if [[ -z $b ]]; then printf '      %s\n' "$a"; else printf '      %-9s %s  %s%s%s\n' "$a" "$(pretty "$b")" "$D" "${rest//$'\t'/  }" "$N"; fi
+      done
+      ((n > 40)) && printf '      %s… %d more. Full list: %s%s\n' "$D" $((n - 40)) "$(pretty "${P_LIST[$j]}")" "$N"
+      printf '\n      %sTo keep something, delete its line from %s before running.%s\n' "$D" "$(pretty "${P_LIST[$j]}")" "$N"
+    fi
+    echo
+    return 0
+  done
+  echo "No cleanable item #$1 in the last report. See: diskclean show" >&2
+  return 1
+}
+
+# ---------------------------------------------------------------- run
+expand_selection() { # "1,3 5-7" | safe -> item numbers, one per line
+  local tok a out=() max=0 j
+  for j in "${!P_NUM[@]}"; do [[ ${P_NUM[$j]} =~ ^[0-9]+$ ]] && max=${P_NUM[$j]}; done
+  for tok in ${1//,/ }; do
+    if [[ $tok == safe ]]; then
+      for j in "${!P_NUM[@]}"; do [[ ${P_RISK[$j]} == safe ]] && out+=("${P_NUM[$j]}"); done
+    elif [[ $tok =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      for ((a = BASH_REMATCH[1]; a <= BASH_REMATCH[2]; a++)); do out+=("$a"); done
+    elif [[ $tok =~ ^[0-9]+$ ]]; then out+=("$tok")
+    else echo "ignored '$tok' (use numbers, ranges like 7-10, or 'safe')" >&2; fi
+  done
+  for a in "${out[@]}"; do
+    if ((a < 1 || a > max)); then echo "ignored $a: no such item (1-$max)" >&2; else echo "$a"; fi
+  done | sort -nu
+}
+
+run_items() {
+  load_plan
+  local sel=$1 k j picked=() sum=0
+  mapfile -t picked < <(expand_selection "$sel")
+  ((${#picked[@]})) || { echo "Nothing selected. Nothing was deleted."; return 0; }
+  ((PLAN_AGE > 60)) && printf '%sNote: this report is %d min old. Sizes may have changed.%s\n' "$Y" "$PLAN_AGE" "$N"
+
+  printf '\n%s━━ You selected %d item(s). These commands will run, in order: ━━━━%s\n' "$B" "${#picked[@]}" "$N"
+  for k in "${picked[@]}"; do
+    j=$((k - 1)); sum=$((sum + P_SIZE[j]))
+    print_item "$j"
+  done
+  printf '\n%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$B" "$N"
+  printf 'About %s%s%s will be freed.\n\n' "$B" "$(human $sum)" "$N"
+  local ans
+  read -rp "Type 'yes' to run them: " ans || { echo; return 0; }
+  [[ $ans == yes ]] || { echo "Cancelled. Nothing was deleted."; return 0; }
+
+  local before after ok=0 fail=0
+  before=$(df -B1 --output=avail "$HOME" | tail -1)
+  for k in "${picked[@]}"; do
+    j=$((k - 1))
+    printf '\n%s▶ [%d] %s%s\n' "$B" "$k" "${P_DESC[$j]}" "$N"
+    printf '  %s$ %s%s\n' "$C" "$(pretty "${P_CMD[$j]}")" "$N"
+    if bash -c "${P_CMD[$j]}"; then printf '  %s✓ done%s\n' "$G" "$N"; ok=$((ok + 1))
+    else printf '  %s✗ failed (exit %d)%s\n' "$R" "$?" "$N"; fail=$((fail + 1)); fi
+  done
+  after=$(df -B1 --output=avail "$HOME" | tail -1)
+  printf '\n%s━━ Done: %d ok, %d failed. Freed %s. Free space now: %s ━━%s\n' "$B" "$ok" "$fail" \
+    "$(human $((after - before)))" "$(human "$after")" "$N"
+  echo "Sizes changed — run 'diskclean' again to rescan before picking more."
+}
+
+# ---------------------------------------------------------------- helpers used by plan commands
+paths_from() { [[ -f $1 ]] || { echo "missing list $1" >&2; exit 1; }; cut -f2 "$1" | grep -v '^$'; }
+
+helper_rm_list() {
+  local p
+  while IFS= read -r p; do
+    case "$p" in "$HOME"/?*) ;; *) echo "  skip (outside home): $p"; continue ;; esac
+    [[ -e $p ]] || continue
+    rm -rf -- "$p" && printf '  removed %s\n' "$(pretty "$p")"
+  done < <(paths_from "$1")
+}
+
+helper_trash_list() {
+  local p
+  while IFS= read -r p; do
+    [[ -e $p ]] || continue
+    gio trash -- "$p" && printf '  trashed %s\n' "$(pretty "$p")"
+  done < <(paths_from "$1")
+}
+
+helper_rm_worktrees() {
+  local w g
+  while IFS= read -r w; do
+    [[ -d $w ]] || continue
+    g=$(git -C "$w" rev-parse --path-format=absolute --git-common-dir) || continue
+    git --git-dir="$g" worktree remove "$w" && printf '  removed worktree %s\n' "$(pretty "$w")"
+  done < <(paths_from "$1")
+}
+
+# ---------------------------------------------------------------- main
+export PATH="$(dirname "$(readlink -f "$0")"):$PATH" # so plan commands find 'diskclean'
+
+case "$MODE" in
+  rm-list) helper_rm_list "$ARG"; exit ;;
+  trash-list) helper_trash_list "$ARG"; exit ;;
+  rm-worktrees) helper_rm_worktrees "$ARG"; exit ;;
+  show) print_report; echo; echo "Run items: diskclean run 1,3,7-10   ·   inspect: diskclean details N"; exit ;;
+  details) [[ -n $ARG ]] || { echo "usage: diskclean details N" >&2; exit 2; }; show_details "$ARG"; exit ;;
+  run) [[ -n $ARG ]] || { echo "usage: diskclean run 1,3,7-10" >&2; exit 2; }; run_items "$ARG"; exit ;;
+esac
+
+scan_docker
+scan_packages
+scan_apps
+scan_artifacts
+scan_worktrees
+scan_review_only
+[[ -t 2 ]] && printf '\r\e[K' >&2
+save_plan
+print_report
+if ((REPORT_ONLY)) || [[ ! -t 0 ]]; then
+  printf '\n%sReport only — nothing was deleted.%s\n' "$D" "$N"
+  echo "Run items: diskclean run 1,3,7-10   ·   inspect: diskclean details N"
+  exit 0
+fi
+echo
+read -rp "Items to clean (e.g. 1,2,3,7-10 or 'safe'; Enter = none): " SEL || { echo; exit 0; }
+if [[ -z ${SEL// /} ]]; then
+  echo "Nothing selected. Nothing was deleted. Later: diskclean run 1,3,7-10"
+  exit 0
+fi
+run_items "$SEL"

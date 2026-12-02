@@ -51,6 +51,7 @@ If fish is the login shell (`chsh -s /usr/bin/fish`), Hyprland starts from `~/.c
 - illogical-impulse (Quickshell) config
 - foot terminal config
 - zshrc.d scripts
+- `diskclean`: disk usage report + approval-gated cleanup (`~/.local/bin`)
 
 ## What's not included (install separately)
 
